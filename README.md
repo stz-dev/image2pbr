@@ -16,7 +16,11 @@ script that builds the material for you.
 
 - **Qwen + Gemini pipeline** - Qwen (vision, via Groq) describes the material and what each colour is
   (rust, bare metal, wood, …); Gemini turns that description into precise generator settings.
-- **5 maps:** roughness, metallic, normal (OpenGL), height (16-bit PNG), ambient occlusion.
+- **5 maps:** roughness, metallic, normal (OpenGL), height, ambient occlusion. Height **and normal** are saved as 16-bit PNG (no banding in Blender; can be switched off).
+- **Base colour clean-up** - removes baked light/shadow, tames glare and lifts deep shadows, so `basecolor.png` is closer to a real albedo.
+- **Fast** - big blurs run on a downscaled copy, the height field is shared by normal/height/AO and maps render in parallel: all 5 maps at 2048 px take well under a second (before 1.1: up to ~2 minutes with a large AO radius).
+- **Border-aware** - blurs wrap around the edges only when the image really tiles, so ordinary photos get no dark/bright bands along the borders.
+- **Any input** - 16-bit PNG/TIFF, images with transparency, grey images and phone photos (EXIF rotation) are read correctly.
 - **~20 parameters per map**, all editable by hand with sliders: channel, blur, baked-light removal, CLAHE,
   levels, gamma, contrast, sharpen, per-colour region values, binarize/cleanup for metallic masks,
   multi-scale normal weights, AO radius/strength, and more.
@@ -25,11 +29,19 @@ script that builds the material for you.
 - **Blender script** - builds a Principled BSDF material with all nodes wired (Non-Color maps, Normal Map
   node, Displacement, AO multiplied into base colour).
 - **Seamless option** - make any texture tileable (variance-preserving cross-fade).
-- **Real-time 3D viewer** - WebGL in your browser (no Blender needed): drag to rotate, wheel to zoom, sphere / plane / cube. Every map has its own **strength slider** (base colour, roughness, metallic, normal, AO, height as bump and as real displacement), plus light direction/height/intensity, environment light and tiling. Settings are remembered, *Save PNG* takes a screenshot, and a standalone `viewer.html` is offered for download.
+- **Real-time 3D viewer** - WebGL in your browser (no Blender needed): drag to rotate, wheel to zoom, sphere / plane / cube. Maps you have not generated yet are rendered from the current sliders automatically. Every map has its own **strength slider** (base colour, roughness, metallic, normal, AO, height as bump and as real displacement), plus light direction/height/intensity, environment light and tiling. Settings are remembered, *Save PNG* takes a screenshot, and a standalone `viewer.html` is offered for download.
 - **One Gemini request for all maps** (cached per map, so re-runs cost nothing) and **your own named presets** (*My: name*, stored in `user_presets.json`).
 - **Batch mode** - process a whole set of images into one ZIP.
-- **Undo** per map, **presets** that work without AI, **dark theme**.
-- **AI response cache** - identical requests don't burn your free-tier limits.
+- **Undo** per map, **presets** that work without AI, **dark theme**, a **gallery of all generated maps**, and the map parameters sit right next to the preview.
+- **Saves your free AI requests:**
+  - every answer is cached on disk: the same image + hint + model is never sent twice (even after a restart, even with different spacing in the text);
+  - the Qwen description is reused when you change the palette size or the seamless option;
+  - one Gemini request returns the settings of **all 5 maps**, so switching maps or adding one later costs nothing;
+  - **Gemini-only mode** (Settings): 1 request per image instead of 2, Qwen is not used;
+  - identical requests running at the same time are merged; no pointless retry when the daily quota is used up (short rate limits wait exactly as long as the server asks);
+  - Qwen runs without hidden "thinking" (far fewer tokens) and images are sent at 768 px;
+  - model lists are fetched once per 30 minutes; a counter in Settings shows sent vs. cached requests;
+  - *Ask the AI again* forces a new answer when you really want one.
 - **Model pickers** for Qwen/Gemini (lists are fetched from the APIs) and built-in key setup with
   error messages when a service isn't working.
 

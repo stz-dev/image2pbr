@@ -21,6 +21,7 @@ import os
 MATERIAL_NAME = "Image2PBR"
 TILING = 1.0            # texture repeat (use a seamless base colour for tiling > 1)
 DISPLACEMENT = 0.05     # height scale in metres (only if a height map exists)
+AO_STRENGTH = 1.0       # how much the AO map darkens the base colour (0 = off)
 TEXTURE_DIR = ""        # folder with the maps. Empty = search automatically (see below)
 
 FILES = __FILES__       # role -> file name
@@ -72,7 +73,10 @@ def _find_dir():
 DIR = _find_dir()
 print("Image2PBR: using textures from", DIR)
 mat = bpy.data.materials.get(MATERIAL_NAME) or bpy.data.materials.new(MATERIAL_NAME)
-mat.use_nodes = True
+try:
+    mat.use_nodes = True        # always on (and deprecated) in Blender 5
+except Exception:
+    pass
 nodes, links = mat.node_tree.nodes, mat.node_tree.links
 nodes.clear()
 
@@ -122,14 +126,22 @@ def connect(node, socket):
 if "basecolor" in FILES:
     base = tex("basecolor", "sRGB")
     ao_node = tex("ao", "Non-Color") if "ao" in FILES else _Missing()
-    if not isinstance(ao_node, _Missing) and not isinstance(base, _Missing):
-        mix = nodes.new("ShaderNodeMixRGB")
-        mix.blend_type = "MULTIPLY"
-        mix.inputs["Fac"].default_value = 1.0
+    if not isinstance(ao_node, _Missing) and not isinstance(base, _Missing) and AO_STRENGTH > 0:
+        try:                                            # Blender 3.4+ (works in 4.x and 5.x)
+            mix = nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.blend_type = "MULTIPLY"
+            fac, a_in, b_in, res = mix.inputs[0], mix.inputs[6], mix.inputs[7], mix.outputs[2]
+        except Exception:                               # old Blender
+            mix = nodes.new("ShaderNodeMixRGB")
+            mix.blend_type = "MULTIPLY"
+            fac, a_in, b_in, res = mix.inputs["Fac"], mix.inputs["Color1"], mix.inputs["Color2"], mix.outputs["Color"]
+        fac.default_value = AO_STRENGTH
+        mix.label = "AO multiply"
         mix.location = (300, 300)
-        connect(base, mix.inputs["Color1"])
-        connect(ao_node, mix.inputs["Color2"])
-        links.new(mix.outputs["Color"], bsdf.inputs["Base Color"])
+        connect(base, a_in)
+        connect(ao_node, b_in)
+        links.new(res, bsdf.inputs["Base Color"])
     else:
         connect(base, bsdf.inputs["Base Color"])
 
@@ -172,10 +184,10 @@ print("Image2PBR: material '%s' created from %s" % (MATERIAL_NAME, DIR))
 
 README_TXT = """Image2PBR export
 ================
-basecolor.png  - source colour (sRGB)
+basecolor.png  - colour (sRGB), with the optional lighting clean-up
 roughness.png / metallic.png / ao.png - greyscale, import as Non-Color
-normal.png     - OpenGL normal map (Blender), import as Non-Color
-height.png     - 16-bit displacement, import as Non-Color
+normal.png     - OpenGL normal map (Blender), import as Non-Color (16-bit if enabled)
+height.png     - displacement, import as Non-Color (16-bit if enabled)
 params.json    - exact parameters used (reproducible)
 blender_setup.py - Blender -> Scripting -> Open -> Run Script: builds the material for you
 """
@@ -203,16 +215,19 @@ def save_png(path: str, arr: np.ndarray) -> str:
 
 
 def write_bundle(zf: zipfile.ZipFile, prefix: str, rgb: np.ndarray, pal: dict | None,
-                 params_by_map: dict, max_side: int | None) -> list[str]:
-    """Render every map in params_by_map at full size and write them (plus Blender script) into zf."""
-    base = pbr.fit(rgb, max_side)
+                 params_by_map: dict, max_side: int | None, albedo: dict | None = None,
+                 bit16: bool = True) -> list[str]:
+    """Render every map in params_by_map at full size (in parallel) and write them + Blender script."""
+    base = pbr.render_basecolor(rgb, albedo, max_side)
     files = {"basecolor": "basecolor.png"}
     zf.writestr(prefix + "basecolor.png", png_bytes(base))
-    for name, params in params_by_map.items():
-        arr = pbr.render(rgb, name, params, pal, max_side=max_side, bit16=(name == "height"))
+    maps = pbr.render_set(rgb, params_by_map, pal, max_side, bit16=bit16)
+    for name, arr in maps.items():
         files[name] = f"{name}.png"
         zf.writestr(prefix + files[name], png_bytes(arr))
     zf.writestr(prefix + "blender_setup.py", blender_script(files))
-    zf.writestr(prefix + "params.json", json.dumps(params_by_map, indent=2, ensure_ascii=False))
+    meta = {"maps": params_by_map, "basecolor": pbr.sanitize_albedo(albedo),
+            "size": [int(base.shape[1]), int(base.shape[0])], "bit16": bool(bit16)}
+    zf.writestr(prefix + "params.json", json.dumps(meta, indent=2, ensure_ascii=False))
     zf.writestr(prefix + "README.txt", README_TXT)
     return list(files)

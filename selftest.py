@@ -66,7 +66,7 @@ def main():
     for m in pbr.MAPS:
         params, notes = results.get(m, (pbr.defaults(m), "(defaults)"))
         print(f"  {m}: {notes}")
-        out = pbr.render(rgb, m, params, pal, max_side=2048)
+        out = pbr.render(rgb, m, params, pal, max_side=2048, bit16=(m in ("height", "normal")))
         export.save_png(f"{OUT}/{m}.png", out)
         out8 = (out >> 8).astype(np.uint8) if out.dtype == np.uint16 else out
         tiles.append(np.stack([out8] * 3, -1) if out8.ndim == 2 else out8)

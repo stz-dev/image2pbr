@@ -12,7 +12,6 @@ import zipfile
 
 import gradio as gr
 import numpy as np
-from PIL import Image
 
 from . import ai, export, pbr, presets, settings, viewer
 
@@ -72,7 +71,8 @@ def explain_error(e: ai.AIError | Exception) -> str:
     advice = {
         "key": f"Open **Settings** and paste a valid key. Create one: "
                f"{settings.KEY_LINKS.get(e.service or '', '')}",
-        "limit": "Free-tier limit reached. Wait about a minute, enable the cache, or pick another model in Settings.",
+        "limit": "Free-tier limit. Per-minute: wait a minute. Daily: pick another model in Settings or "
+                 "use another key. Already generated results are cached.",
         "model": "Pick another model in **Settings** (press *Refresh model lists*).",
         "network": "Check your internet connection or VPN. Presets and sliders still work offline.",
         "response": "Try again. If it keeps happening, try another model in Settings.",
@@ -104,18 +104,24 @@ def show_error():
 # --------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------
-def _to_rgb(img) -> np.ndarray:
-    if img is None:
+def _to_rgb(src) -> np.ndarray:
+    if src is None:
         raise gr.Error("Upload an image first.")
-    a = np.asarray(img)
-    if a.ndim == 2:
-        a = np.stack([a] * 3, -1)
-    return a[..., :3].astype(np.uint8)
+    return pbr.to_rgb8(src)
 
 
-def _prep(img, seamless, blend) -> np.ndarray:
-    rgb = _to_rgb(img)
+def _prep(src, seamless, blend, max_side=None) -> np.ndarray:
+    """Source image (optionally downscaled first, which makes previews fast) + optional seamless."""
+    rgb = pbr.fit(_to_rgb(src), max_side)
     return pbr.make_seamless(rgb, blend) if seamless else rgb
+
+
+def _albedo(vals) -> dict:
+    return pbr.sanitize_albedo({sp["key"]: v for sp, v in zip(pbr.ALBEDO, vals)})
+
+
+def _gallery(maps: dict) -> list:
+    return [(_show(_to_u8(maps[m])), m) for m in pbr.MAPS if m in (maps or {})]
 
 
 def _ensure_pal(rgb, pal, k):
@@ -130,6 +136,7 @@ def _size(choice) -> int | None:
 
 
 def _show(arr: np.ndarray) -> np.ndarray:
+    arr = _to_u8(arr)
     return np.stack([arr] * 3, -1) if arr.ndim == 2 else arr
 
 
@@ -188,33 +195,41 @@ def _push(hist, map_name, params):
 # --------------------------------------------------------------------------
 # Handlers: image, palette, rendering
 # --------------------------------------------------------------------------
-def on_upload(img, k):
-    if img is None:
-        return None, "", {}, {}, None
-    rgb = _to_rgb(img)
+def on_upload(path, k):
+    """Decode the file ONCE (16-bit, alpha, EXIF rotation handled) and keep it in memory."""
+    empty = (None, None, "", {}, {}, None, "", "", "", [])
+    if not path:
+        return empty
+    try:
+        rgb = pbr.load_image(path)
+    except Exception as e:                          # noqa: BLE001
+        raise gr.Error(f"Could not read this image: {e}")
     pal = pbr.extract_palette(rgb, int(k))
-    return pal, pbr.palette_html(pal), {}, {}, None
+    h, w = rgb.shape[:2]
+    info = f"**{w} × {h} px**" + ("  ·  large image: previews use 1024 px, exports use the chosen size"
+                                   if max(h, w) > PREVIEW_SIDE else "")
+    return rgb, pal, pbr.palette_html(pal), {}, {}, None, "", "", info, []
 
 
-def on_k_change(img, k):
-    if img is None:
+def on_k_change(src, k):
+    if src is None:
         return None, ""
-    pal = pbr.extract_palette(_to_rgb(img), int(k))
+    pal = pbr.extract_palette(_to_rgb(src), int(k))
     return pal, pbr.palette_html(pal)
 
 
 def _render_impl(img, pal, k, seamless, blend, map_name, maps, hist, vals, push):
     if img is None:
-        return None, maps, hist
-    rgb = _prep(img, seamless, blend)
-    pal = _ensure_pal(rgb, pal, k)
+        return None, maps, hist, gr.update()
+    rgb = _prep(img, seamless, blend, PREVIEW_SIDE)
+    pal = _ensure_pal(_to_rgb(img), pal, k)
     params = _params_from_widgets(map_name, vals)
-    out = pbr.render(rgb, map_name, params, pal, max_side=PREVIEW_SIDE)
+    out = pbr.render(rgb, map_name, params, pal)
     maps = dict(maps or {})
     maps[map_name] = out
     if push:
         hist = _push(hist, map_name, params)
-    return _show(out), maps, hist
+    return _show(out), maps, hist, _gallery(maps)
 
 
 def do_render(img, pal, k, seamless, blend, map_name, maps, hist, *vals):
@@ -236,9 +251,14 @@ def do_undo(map_name, hist):
     return [hist] + _widget_updates({map_name: lst[-1]})
 
 
-def do_reset(map_name, pal, k):
-    kk = int(k)
+def do_reset(map_name):
     return _widget_updates({map_name: pbr.defaults(map_name)})
+
+
+def do_albedo_preview(src, seamless, blend, *avals):
+    if src is None:
+        return None
+    return pbr.render_basecolor(_prep(src, seamless, blend, PREVIEW_SIDE), _albedo(avals))
 
 
 def do_preset(img, k, map_name, preset):
@@ -280,37 +300,61 @@ def do_switch(map_name):
 # --------------------------------------------------------------------------
 # Handlers: AI
 # --------------------------------------------------------------------------
-@guarded
-def do_describe(img, pal, k, seamless, blend, hint):
-    rgb = _prep(img, seamless, blend)
-    pal = _ensure_pal(rgb, pal, k)
-    return ai.describe_with_qwen(rgb, pal, hint), ""
+def _ai_image(img) -> np.ndarray:
+    """What the AI looks at: the ORIGINAL picture at 1024 px. The seamless option and the palette size
+    do not change the material, so they must not trigger new (paid / rate-limited) requests."""
+    return pbr.fit(_to_rgb(img), PREVIEW_SIDE)
+
+
+def _ask_ai(maps_wanted, rgb, pal, hint, desc, send_img, fresh):
+    """Returns (description, {map: (params, notes)}) with the fewest possible requests."""
+    if settings.ai_mode() == "gemini":
+        user_desc = ai.user_description(desc)
+        res = ai.params_for_maps(maps_wanted, user_desc, pal, hint, rgb, fresh=fresh)   # 1 request
+        return (desc if user_desc else res.pop("_description", desc)), res
+    if not (desc or "").strip():
+        desc = ai.describe_with_qwen(rgb, pal, hint, fresh=fresh)                         # cached per image
+    res = ai.params_for_maps(maps_wanted, desc, pal, hint, rgb if send_img else None, fresh=fresh)
+    return desc, res
 
 
 @guarded
-def do_params(img, pal, k, seamless, blend, map_name, desc, hint, send_img):
-    rgb = _prep(img, seamless, blend)
-    pal = _ensure_pal(rgb, pal, k)
-    if not desc.strip():
+def do_describe(img, pal, k, seamless, blend, hint, fresh=False):
+    rgb = _ai_image(img)
+    pal = _ensure_pal(_to_rgb(img), pal, k)
+    if settings.ai_mode() == "gemini":                 # the description comes with the settings: 1 request
+        desc, _ = _ask_ai(pbr.MAPS, rgb, pal, hint, "", True, fresh)
+        return desc, ""
+    return ai.describe_with_qwen(rgb, pal, hint, fresh=bool(fresh)), ""
+
+
+@guarded
+def do_params(img, pal, k, seamless, blend, map_name, desc, hint, send_img, fresh=False):
+    rgb = _ai_image(img)
+    pal = _ensure_pal(_to_rgb(img), pal, k)
+    if settings.ai_mode() != "gemini" and not (desc or "").strip():
         raise gr.Error("The description is empty: press 'Describe (Qwen)' first or type a description.")
-    params, notes = ai.params_with_gemini(map_name, desc, pal, hint, rgb if send_img else None)
-    return [notes, ""] + _widget_updates({map_name: params})
+    _, res = _ask_ai([map_name], rgb, pal, hint, desc, send_img, False)   # fresh was applied when describing
+    if map_name not in res:
+        raise gr.Error(f"Gemini did not return settings for '{map_name}'. Try again.")
+    params, notes = res[map_name]
+    return [notes + "\n\n" + ai.stats_text(), ""] + _widget_updates({map_name: params})
 
 
 @guarded
-def do_all(img, pal, k, seamless, blend, hint, send_img, desc, sel_maps, size, map_choice, maps, hist):
-    """Describe once, ask Gemini for every selected map, render everything and build the ZIP."""
+def do_all(img, pal, k, seamless, blend, hint, send_img, desc, sel_maps, size, map_choice, maps, hist,
+           bit16, fresh, *avals):
+    """Describe once (cached), ONE Gemini request for every map, render everything and build the ZIP."""
     if not sel_maps:
         raise gr.Error("Select at least one map to generate.")
-    rgb = _prep(img, seamless, blend)
-    pal = _ensure_pal(rgb, pal, k)
-    if not desc.strip():
-        desc = ai.describe_with_qwen(rgb, pal, hint)
-
+    t0 = time.time()
+    full = _prep(img, seamless, blend)
+    rgb = pbr.fit(full, PREVIEW_SIDE)
+    pal = _ensure_pal(_to_rgb(img), pal, k)
     wanted = [x for x in pbr.MAPS if x in sel_maps]
-    results = ai.params_for_maps(wanted, desc, pal, hint, rgb if send_img else None)   # ONE Gemini request
+    desc, results = _ask_ai(wanted, _ai_image(img), pal, hint, desc, send_img, bool(fresh))
+
     params_by_map, notes, warnings = {}, [], []
-    maps = dict(maps or {})
     for m in wanted:
         if m in results:
             params, note = results[m]
@@ -319,69 +363,90 @@ def do_all(img, pal, k, seamless, blend, hint, send_img, desc, sel_maps, size, m
             params = pbr.sanitize(m, {}, len(pal["share"]))
             warnings.append(f"{m}: not in the AI answer - default parameters used")
         params_by_map[m] = params
-        maps[m] = pbr.render(rgb, m, params, pal, max_side=PREVIEW_SIDE)
         hist = _push(hist, m, params)
+    maps = dict(maps or {})
+    maps.update(pbr.render_set(rgb, params_by_map, pal))
 
-    zip_path = _make_zip(rgb, pal, params_by_map, _size(size), "image2pbr")
+    zip_path = _make_zip(full, pal, params_by_map, _size(size), "image2pbr", _albedo(avals), bit16)
     shown = map_choice if map_choice in maps else next(iter(params_by_map))
+    notes.append(f"_Done in {time.time() - t0:.1f} s._  " + ai.stats_text())
     err = ("⚠️ " + "; ".join(warnings)) if warnings else ""
-    return ([desc, "\n\n".join(notes), err, _show(maps[shown]), maps, hist, zip_path]
+    return ([desc, "\n\n".join(notes), err, _show(maps[shown]), maps, hist, zip_path, _gallery(maps)]
             + _widget_updates(params_by_map))
 
 
-def _make_zip(rgb, pal, params_by_map, max_side, name) -> str:
+def _make_zip(rgb, pal, params_by_map, max_side, name, albedo=None, bit16=True) -> str:
     os.makedirs(OUT_DIR, exist_ok=True)
     path = os.path.join(OUT_DIR, f"{name}_{time.strftime('%Y%m%d_%H%M%S')}.zip")
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-        export.write_bundle(zf, "", rgb, pal, params_by_map, max_side)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=4) as zf:
+        export.write_bundle(zf, "", rgb, pal, params_by_map, max_side, albedo, bit16)
     return path
 
 
-def do_save(img, pal, k, seamless, blend, map_name, size, *vals):
+def do_save(img, pal, k, seamless, blend, map_name, size, bit16, *vals):
     rgb = _prep(img, seamless, blend)
-    pal = _ensure_pal(rgb, pal, k)
+    pal = _ensure_pal(_to_rgb(img), pal, k)
     params = _params_from_widgets(map_name, vals)
-    arr = pbr.render(rgb, map_name, params, pal, max_side=_size(size), bit16=(map_name == "height"))
+    arr = pbr.render(rgb, map_name, params, pal, max_side=_size(size), bit16=bool(bit16))
     path = os.path.join(OUT_DIR, f"texture_{map_name}_{time.strftime('%Y%m%d_%H%M%S')}.png")
     return export.save_png(path, arr)
 
 
-def do_zip_current(img, pal, k, seamless, blend, sel_maps, size, *vals):
+def do_zip_current(img, pal, k, seamless, blend, sel_maps, size, bit16, *vals):
     """ZIP with the CURRENT slider settings of every selected map (no AI calls)."""
     if not sel_maps:
         raise gr.Error("Select at least one map.")
+    n = len(pbr.ALBEDO)
+    avals, vals = vals[:n], vals[n:]
     rgb = _prep(img, seamless, blend)
-    pal = _ensure_pal(rgb, pal, k)
+    pal = _ensure_pal(_to_rgb(img), pal, k)
     params = {m: _params_from_widgets(m, vals) for m in pbr.MAPS if m in sel_maps}
-    return _make_zip(rgb, pal, params, _size(size), "image2pbr")
+    return _make_zip(rgb, pal, params, _size(size), "image2pbr", _albedo(avals), bit16)
 
 
 # --------------------------------------------------------------------------
 # 3D preview
 # --------------------------------------------------------------------------
-def do_preview(img, seamless, blend, maps):
-    """Build the interactive WebGL viewer (HTML) from the image and the generated maps."""
+VIEWER_SIDE = 1024
+
+
+def do_preview(img, seamless, blend, maps, pal=None, k=6, *vals):
+    """Build the interactive WebGL viewer. Maps not generated yet are rendered from the current sliders."""
     if img is None:
-        return "", "Upload an image first.", None
-    maps = maps or {}
-    albedo = pbr.fit(_prep(img, seamless, blend), 1024)
-    doc = viewer.build_document(albedo, maps, 512)
+        return "", "Upload an image first.", None, maps, gr.update()
+    n = len(pbr.ALBEDO)
+    avals, wvals = vals[:n], vals[n:]
+    maps = dict(maps or {})
+    filled = []
+    if wvals:
+        missing = [m for m in pbr.MAPS if m not in maps]
+        if missing:
+            rgb = _prep(img, seamless, blend, PREVIEW_SIDE)
+            pal = _ensure_pal(_to_rgb(img), pal, k)
+            maps.update(pbr.render_set(rgb, {m: _params_from_widgets(m, wvals) for m in missing}, pal))
+            filled = missing
+    albedo = pbr.render_basecolor(_prep(img, seamless, blend, VIEWER_SIDE), _albedo(avals))
+    doc = viewer.build_document(albedo, maps, VIEWER_SIDE)
     have = [m for m in pbr.MAPS if m in maps]
     info = "**Maps in the viewer:** base colour" + "".join(f", {m}" for m in have)
+    if filled:
+        info += f"  \n_Rendered from the current slider settings:_ {', '.join(filled)}."
     missing = [m for m in pbr.MAPS if m not in maps]
     if missing:
         info += f"  \n**Not generated yet:** {', '.join(missing)} (their sliders are disabled)."
+    if not pbr.is_tileable(albedo):
+        info += "  \n💡 The image is not seamless, so seams are visible when it repeats. Tick *Make seamless*."
     path = os.path.join(OUT_DIR, "viewer.html")
     os.makedirs(OUT_DIR, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(doc)
-    return viewer.iframe(doc, 720), info, path
+    return viewer.iframe(doc, 720), info, path, maps, _gallery(maps)
 
 
 # --------------------------------------------------------------------------
 # Batch
 # --------------------------------------------------------------------------
-def do_batch(files, sel_maps, mode, preset, k, seamless, blend, size, hint, send_img, *vals):
+def do_batch(files, sel_maps, mode, preset, k, seamless, blend, size, hint, send_img, bit16, *vals):
     if not files:
         raise gr.Error("Add some images first.")
     if not sel_maps:
@@ -389,17 +454,23 @@ def do_batch(files, sel_maps, mode, preset, k, seamless, blend, size, hint, send
     if mode == "Preset (no AI)" and not preset:
         raise gr.Error("Choose a preset for the batch.")
     maps_sel = [m for m in pbr.MAPS if m in sel_maps]
+    n = len(pbr.ALBEDO)
+    albedo, vals = _albedo(vals[:n]), vals[n:]
     os.makedirs(OUT_DIR, exist_ok=True)
     zpath = os.path.join(OUT_DIR, f"batch_{time.strftime('%Y%m%d_%H%M%S')}.zip")
     log, fatal = [], False
     paths = [f if isinstance(f, str) else getattr(f, "name", str(f)) for f in files]
+    used = {}
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
         for i, path in enumerate(paths, 1):
             name = os.path.splitext(os.path.basename(path))[0]
+            used[name] = used.get(name, 0) + 1
+            if used[name] > 1:                      # two files with the same name -> separate folders
+                name = f"{name}_{used[name]}"
             log.append(f"[{i}/{len(paths)}] {name} ...")
             yield "\n".join(log), None
             try:
-                rgb = np.array(Image.open(path).convert("RGB"))
+                rgb = pbr.load_image(path)
                 if seamless:
                     rgb = pbr.make_seamless(rgb, blend)
                 pal = pbr.extract_palette(rgb, int(k))
@@ -411,8 +482,7 @@ def do_batch(files, sel_maps, mode, preset, k, seamless, blend, size, hint, send
                 else:
                     if fatal:
                         raise ai.AIError("AI skipped (key/network problem earlier)", None, "other")
-                    desc = ai.describe_with_qwen(rgb, pal, hint)
-                    res = ai.params_for_maps(maps_sel, desc, pal, hint, rgb if send_img else None)
+                    _, res = _ask_ai(maps_sel, pbr.fit(rgb, PREVIEW_SIDE), pal, hint, "", send_img, False)
                     params = {}
                     for m in maps_sel:
                         if m in res:
@@ -420,14 +490,16 @@ def do_batch(files, sel_maps, mode, preset, k, seamless, blend, size, hint, send
                         else:
                             params[m] = pbr.sanitize(m, {}, kk)
                             log.append(f"    {m}: not in the AI answer, defaults used")
-                export.write_bundle(zf, f"{name}/", rgb, pal, params, _size(size))
+                export.write_bundle(zf, f"{name}/", rgb, pal, params, _size(size), albedo, bit16)
                 log[-1] += " done"
             except ai.AIError as e:
-                if e.kind in ("key", "network"):
-                    fatal = True
+                if e.kind in ("key", "network") or (e.kind == "limit" and "DAILY" in str(e)):
+                    fatal = True                    # do not burn time/requests on the remaining images
                 log[-1] += f" FAILED: {e}"
             except Exception as e:                  # noqa: BLE001
                 log[-1] += f" FAILED: {e}"
+    if mode.startswith("AI"):
+        log.append(ai.stats_text().replace("**", ""))
     log.append(f"Finished. ZIP: {zpath}")
     yield "\n".join(log), zpath
 
@@ -488,6 +560,23 @@ def do_models_changed(qwen, gem, remember):
             pass
 
 
+def do_ai_mode(label, remember):
+    mode = next((k for k, v in settings.AI_MODES.items() if v == label), "qwen")
+    os.environ["IMAGE2PBR_AI_MODE"] = mode
+    if remember:
+        try:
+            settings.save_env({"IMAGE2PBR_AI_MODE": mode})
+        except OSError:
+            pass
+    return ai.stats_text()
+
+
+def do_refresh_models_force():
+    results = {s: ai.check_service(s, force=True) for s in ("gemini", "groq")}
+    q, g = _model_updates(results)
+    return status_md(results), q, g
+
+
 def do_cache_toggle(on):
     os.environ["IMAGE2PBR_CACHE"] = "1" if on else "0"
 
@@ -495,6 +584,7 @@ def do_cache_toggle(on):
 def do_cache_clear():
     n = ai.cache_clear()
     gr.Info(f"Cache cleared ({n} entries).")
+    return ai.stats_text()
 
 
 DARK_JS = """() => {
@@ -528,13 +618,15 @@ def build() -> gr.Blocks:
                     "computed from your image's pixels.")
         banner = gr.Markdown("Checking API keys...")
         pal_state, maps_state, hist_state = gr.State(None), gr.State({}), gr.State({})
+        src = gr.State(None)                    # decoded source image (decoded once, not on every slider move)
 
         with gr.Tabs():
             # ------------------------------------------------------------------ Generate
             with gr.Tab("Generate"):
                 with gr.Row():
                     with gr.Column(scale=1):
-                        img = gr.Image(label="Source texture", type="numpy", image_mode="RGB", height=300)
+                        img = gr.Image(label="Source texture", type="filepath", height=300)
+                        img_info = gr.Markdown("")
                         map_choice = gr.Radio(pbr.MAPS, value="roughness", label="Map to edit / preview")
                         sel_maps = gr.CheckboxGroup(pbr.MAPS, value=DEFAULT_MAPS,
                                                     label="Maps for “Generate all + ZIP”")
@@ -543,11 +635,14 @@ def build() -> gr.Blocks:
                         with gr.Row():
                             k_slider = gr.Slider(2, 10, value=6, step=1, label="Palette colours")
                             size_dd = gr.Dropdown(SIZE_CHOICES, value="2048", label="Output size (px)")
+                        bit16 = gr.Checkbox(value=True, label="16-bit height & normal (smoother, no banding in Blender)")
                         with gr.Row():
                             seamless = gr.Checkbox(value=False, label="Make seamless (tileable)")
                             blend = gr.Slider(0.05, 1.0, value=0.5, step=0.05, label="Seamless blend width")
                         send_img = gr.Checkbox(value=False, label="Also send the image to Gemini (more accurate; "
                                                "free-tier data may be used by Google)")
+                        fresh = gr.Checkbox(value=False, label="Ask the AI again (ignore the saved answer for this "
+                                                              "image; uses requests)")
                         btn_all = gr.Button("⚡ Generate ALL selected maps (Qwen + Gemini) + ZIP", variant="primary")
                         with gr.Row():
                             btn_auto = gr.Button("Auto for this map")
@@ -583,21 +678,28 @@ def build() -> gr.Blocks:
                         with gr.Row():
                             btn_save = gr.Button("💾 Save this map (PNG)")
                             btn_zip = gr.Button("📦 ZIP with current settings")
-                        saved_file = gr.File(label="Saved PNG")
-                        zip_file = gr.File(label="ZIP bundle (maps + Blender script)")
+                        comps = []
+                        groups = {}
+                        with gr.Accordion("Parameters of the selected map (changes update the preview)", open=True):
+                            for m in pbr.MAPS:
+                                with gr.Group(visible=(m == "roughness")) as grp:
+                                    for mm, sp in FLAT:
+                                        if mm == m:
+                                            comps.append(make_widget(sp))
+                                groups[m] = grp
+                        gallery = gr.Gallery(label="All generated maps (click to enlarge)", columns=5, height=170,
+                                             object_fit="contain", allow_preview=True)
+                        with gr.Accordion("Base colour clean-up (basecolor.png + 3D viewer)", open=False):
+                            gr.Markdown("Photos often contain baked light, shadows and glare. Removing them gives a "
+                                        "more correct base colour. 0 = keep the photo unchanged.")
+                            albedo_comps = [make_widget(sp) for sp in pbr.ALBEDO]
+                        with gr.Row():
+                            saved_file = gr.File(label="Saved PNG", height=90)
+                            zip_file = gr.File(label="ZIP bundle (maps + Blender script)", height=90)
                         gr.Markdown("**In Blender:** run `blender_setup.py` from the ZIP (Scripting tab → Open → "
                                     "Run Script), or load the maps manually: *Non-Color* for everything except the "
                                     "base colour; normal map through a *Normal Map* node (OpenGL).")
 
-                comps = []
-                groups = {}
-                with gr.Accordion("Parameters of the selected map", open=True):
-                    for m in pbr.MAPS:
-                        with gr.Group(visible=(m == "roughness")) as grp:
-                            for mm, sp in FLAT:
-                                if mm == m:
-                                    comps.append(make_widget(sp))
-                        groups[m] = grp
 
             # ------------------------------------------------------------------ 3D preview
             with gr.Tab("3D preview") as tab_prev:
@@ -614,7 +716,7 @@ def build() -> gr.Blocks:
             # ------------------------------------------------------------------ Batch
             with gr.Tab("Batch"):
                 gr.Markdown("Process many images at once. Result: one ZIP with a folder per image "
-                            "(maps + Blender script). AI mode uses 1 Qwen + 1 Gemini request per image, "
+                            "(maps + Blender script). AI mode uses 1 Qwen + 1 Gemini request per image (or 1 Gemini request in Gemini-only mode, see Settings), "
                             "so mind the free-tier limits (the cache helps when you re-run).")
                 b_files = gr.File(label="Images", file_count="multiple", file_types=["image"])
                 with gr.Row():
@@ -627,7 +729,7 @@ def build() -> gr.Blocks:
                 b_zip = gr.File(label="Batch ZIP")
 
             # ------------------------------------------------------------------ Settings
-            with gr.Tab("Settings"):
+            with gr.Tab("Settings") as tab_settings:
                 gr.Markdown("## API keys")
                 gr.Markdown(keys_help_md())
                 with gr.Row():
@@ -647,6 +749,13 @@ def build() -> gr.Blocks:
                                           label="Vision model (Groq)", allow_custom_value=True)
                     gem_dd = gr.Dropdown([settings.gemini_model()], value=settings.gemini_model(),
                                          label="Gemini model", allow_custom_value=True)
+                gr.Markdown("## Saving requests")
+                ai_mode = gr.Radio(list(settings.AI_MODES.values()), value=settings.AI_MODES[settings.ai_mode()],
+                                   label="AI mode")
+                gr.Markdown("Every answer is saved: the same image + hint + model is never sent twice, the Qwen "
+                            "description is reused when you change the palette or the seamless option, and one "
+                            "Gemini request returns the settings of all 5 maps.")
+                usage = gr.Markdown(ai.stats_text())
                 gr.Markdown("## Other")
                 with gr.Row():
                     cache_on = gr.Checkbox(value=settings.cache_enabled(),
@@ -655,39 +764,41 @@ def build() -> gr.Blocks:
                     btn_dark = gr.Button("🌓 Toggle dark theme")
 
         # ------------------------------------------------------------------ events
-        render_in = [img, pal_state, k_slider, seamless, blend, map_choice, maps_state, hist_state] + comps
-        render_out = [result, maps_state, hist_state]
+        render_in = [src, pal_state, k_slider, seamless, blend, map_choice, maps_state, hist_state] + comps
+        render_out = [result, maps_state, hist_state, gallery]
 
-        img.upload(on_upload, [img, k_slider], [pal_state, palette_html, maps_state, hist_state, result])
-        k_slider.release(on_k_change, [img, k_slider], [pal_state, palette_html])
+        img.change(on_upload, [img, k_slider],
+                   [src, pal_state, palette_html, maps_state, hist_state, result, desc, notes, img_info, gallery])
+        k_slider.release(on_k_change, [src, k_slider], [pal_state, palette_html])
         map_choice.change(do_switch, map_choice, [groups[m] for m in pbr.MAPS]).then(
             do_render, render_in, render_out)
 
-        prev_in = [img, seamless, blend, maps_state]
-        prev_out = [prev_html, prev_info, prev_file]
-        ai_in = [img, pal_state, k_slider, seamless, blend]
+        prev_in = [src, seamless, blend, maps_state, pal_state, k_slider] + albedo_comps + comps
+        prev_out = [prev_html, prev_info, prev_file, maps_state, gallery]
+        ai_in = [src, pal_state, k_slider, seamless, blend]
         # single-step buttons
-        e = btn_desc.click(do_describe, ai_in + [hint], [desc, err_box])
+        e = btn_desc.click(do_describe, ai_in + [hint, fresh], [desc, err_box])
         e.failure(show_error, None, err_box)
         e = btn_gem.click(do_params, ai_in + [map_choice, desc, hint, send_img], [notes, err_box] + comps)
         e.failure(show_error, None, err_box)
         e.success(do_render, render_in, render_out)
 
         # auto for the current map: describe -> params -> render
-        e1 = btn_auto.click(on_k_change, [img, k_slider], [pal_state, palette_html])
-        e2 = e1.success(do_describe, ai_in + [hint], [desc, err_box])
+        e1 = btn_auto.click(on_k_change, [src, k_slider], [pal_state, palette_html])
+        e2 = e1.success(do_describe, ai_in + [hint, fresh], [desc, err_box])
         e2.failure(show_error, None, err_box)
         e3 = e2.success(do_params, ai_in + [map_choice, desc, hint, send_img], [notes, err_box] + comps)
         e3.failure(show_error, None, err_box)
         e3.success(do_render, render_in, render_out)
 
         # all maps at once
-        e = btn_all.click(do_all, ai_in + [hint, send_img, desc, sel_maps, size_dd, map_choice, maps_state, hist_state],
-                          [desc, notes, err_box, result, maps_state, hist_state, zip_file] + comps)
+        e = btn_all.click(do_all, ai_in + [hint, send_img, desc, sel_maps, size_dd, map_choice, maps_state,
+                                           hist_state, bit16, fresh] + albedo_comps,
+                          [desc, notes, err_box, result, maps_state, hist_state, zip_file, gallery] + comps)
         e.failure(show_error, None, err_box)
         e.success(do_preview, prev_in, prev_out)
 
-        preset.input(do_preset, [img, k_slider, map_choice, preset], comps).then(do_render, render_in, render_out)
+        preset.input(do_preset, [src, k_slider, map_choice, preset], comps).then(do_render, render_in, render_out)
         btn_preset_all.click(do_preset_all, [k_slider, preset], comps).then(do_render, render_in, render_out)
         btn_psave.click(do_save_preset, [preset_name, preset_lists] + comps, [preset, b_preset, preset_name])
         btn_pdel.click(do_delete_preset, preset, [preset, b_preset])
@@ -695,11 +806,14 @@ def build() -> gr.Blocks:
         btn_render.click(do_render, render_in, render_out)
         btn_undo.click(do_undo, [map_choice, hist_state], [hist_state] + comps).then(
             do_render_nopush, render_in, render_out)
-        btn_reset.click(do_reset, [map_choice, pal_state, k_slider], comps).then(do_render, render_in, render_out)
-        btn_save.click(do_save, [img, pal_state, k_slider, seamless, blend, map_choice, size_dd] + comps, saved_file)
-        btn_zip.click(do_zip_current, [img, pal_state, k_slider, seamless, blend, sel_maps, size_dd] + comps, zip_file)
+        btn_reset.click(do_reset, [map_choice], comps).then(do_render, render_in, render_out)
+        btn_save.click(do_save, [src, pal_state, k_slider, seamless, blend, map_choice, size_dd, bit16] + comps,
+                       saved_file)
+        btn_zip.click(do_zip_current, [src, pal_state, k_slider, seamless, blend, sel_maps, size_dd, bit16]
+                      + albedo_comps + comps, zip_file)
         seamless.input(do_render, render_in, render_out)
         blend.release(do_render, render_in, render_out)
+        gr.on([c.release for c in albedo_comps], do_albedo_preview, [src, seamless, blend] + albedo_comps, result)
 
         triggers = []
         for c in comps:
@@ -714,17 +828,19 @@ def build() -> gr.Blocks:
         btn_prev.click(do_preview, prev_in, prev_out)
         tab_prev.select(do_preview, prev_in, prev_out)
 
-        b_run.click(do_batch, [b_files, b_maps, b_mode, b_preset, k_slider, seamless, blend, size_dd, hint, send_img]
-                    + comps, [b_log, b_zip])
+        b_run.click(do_batch, [b_files, b_maps, b_mode, b_preset, k_slider, seamless, blend, size_dd, hint, send_img,
+                               bit16] + albedo_comps + comps, [b_log, b_zip])
 
         btn_keys.click(do_save_keys, [gem_key, groq_key, remember],
                        [keys_status, banner, qwen_dd, gem_dd, gem_key, groq_key])
-        btn_models.click(do_refresh_models, None, [keys_status, qwen_dd, gem_dd]).then(
+        btn_models.click(do_refresh_models_force, None, [keys_status, qwen_dd, gem_dd]).then(
             lambda s: s, keys_status, banner)
         qwen_dd.input(do_models_changed, [qwen_dd, gem_dd, remember], None)
         gem_dd.input(do_models_changed, [qwen_dd, gem_dd, remember], None)
         cache_on.input(do_cache_toggle, cache_on, None)
-        btn_cache.click(do_cache_clear, None, None)
+        btn_cache.click(do_cache_clear, None, usage)
+        ai_mode.input(do_ai_mode, [ai_mode, remember], usage)
+        tab_settings.select(lambda: ai.stats_text(), None, usage)
         btn_dark.click(None, None, None, js=DARK_JS)
 
         demo.load(do_startup, None, [banner, qwen_dd, gem_dd])

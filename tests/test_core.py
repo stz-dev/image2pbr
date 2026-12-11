@@ -150,3 +150,73 @@ def test_viewer_document(wood, palette):
     assert "kNormal" in doc and "kBump" in doc and "kDisp" in doc
     assert 'srcdoc="' in viewer.iframe(doc, 300)
     assert "metallic" not in viewer.build_document(wood, {}, 32).split('"maps":')[1].split("}")[0]
+
+
+def test_sanitize_is_robust():
+    p = pbr.sanitize("normal", {"tileable": "false", "flip_green": "true", "strength": float("nan"),
+                                "channel": "Luminance", "blur": "2.5", "palette_heights": "0.5, -0.5"}, 3)
+    assert p["tileable"] is False and p["flip_green"] is True
+    assert p["strength"] == pbr.defaults("normal")["strength"]
+    assert p["channel"] == "luminance" and p["blur"] == 2.5
+    assert p["palette_heights"] == [0.5, -0.5, 0.0]
+    assert pbr.sanitize("ao", None, 2) == pbr.defaults("ao")
+
+
+def test_fast_gauss_matches_exact():
+    x = samples.make_wood(256).astype(np.float32).mean(-1) / 255
+    for sig in (12, 40):
+        for wrap in (True, False):
+            a, b = pbr._gauss_exact(x, sig, wrap), pbr._gauss(x, sig, wrap)
+            assert np.abs(a - b).max() < 0.012
+
+
+def test_render_set_equals_single_renders(wood, palette):
+    params = {m: pbr.defaults(m) for m in pbr.MAPS}
+    params["ao"]["blur"] = 1.0
+    many = pbr.render_set(wood, params, palette, max_side=128, bit16=True)
+    for m in pbr.MAPS:
+        one = pbr.render(wood, m, params[m], palette, max_side=128, bit16=True)
+        assert many[m].dtype == one.dtype and np.array_equal(many[m], one), m
+    assert many["normal"].dtype == np.uint16 and many["height"].dtype == np.uint16
+
+
+def test_basecolor_cleanup_flattens_lighting():
+    rgb = samples.make_wood(256).astype(np.float32)
+    ramp = np.linspace(0.4, 1.4, 256, dtype=np.float32)[None, :, None]     # baked left-to-right light
+    lit = np.clip(rgb * ramp, 0, 255).astype(np.uint8)
+    out = pbr.render_basecolor(lit, {"albedo_delight": 1.0, "albedo_radius": 60})
+    def tilt(a):
+        col = a.astype(np.float32).mean(axis=(0, 2))
+        return abs(col[-32:].mean() - col[:32].mean())
+    assert tilt(out) < 0.35 * tilt(lit)
+    assert pbr.render_basecolor(lit, None) is lit or np.array_equal(pbr.render_basecolor(lit, None), lit)
+
+
+def test_load_image_handles_16bit_alpha_gray(tmp_path):
+    import cv2
+    a16 = (np.random.default_rng(0).random((40, 60, 3)) * 65535).astype(np.uint16)
+    p = str(tmp_path / "x16.png")
+    cv2.imwrite(p, a16)
+    out = pbr.load_image(p)
+    assert out.shape == (40, 60, 3) and out.dtype == np.uint8
+    assert abs(int(out[5, 5, 0]) - int(a16[5, 5, 2] / 257)) <= 1       # BGR order handled
+    rgba = np.zeros((10, 10, 4), np.uint8)
+    rgba[..., 0] = 255
+    p2 = str(tmp_path / "a.png")
+    cv2.imwrite(p2, rgba)                                    # fully transparent -> grey, not red/black
+    assert tuple(pbr.load_image(p2)[0, 0]) == (128, 128, 128)
+    p3 = str(tmp_path / "g.png")
+    cv2.imwrite(p3, np.full((8, 8), 200, np.uint8))
+    assert pbr.load_image(p3).shape == (8, 8, 3)
+
+
+def test_no_border_bands_on_non_tiling_photo():
+    rgb = samples.make_wood(256).astype(np.float32)
+    ramp = np.linspace(0.5, 1.3, 256, dtype=np.float32)[None, :, None]
+    lit = np.clip(rgb * ramp, 0, 255).astype(np.uint8)
+    assert not pbr.is_tileable(lit)
+    p = pbr.defaults("height")
+    p["delight"] = 80
+    h = pbr.render(lit, "height", p, None).astype(np.float32)
+    assert abs(h[:, -6:].mean() - h[:, 100:156].mean()) < 25
+    assert abs(h[:, :6].mean() - h[:, 100:156].mean()) < 25

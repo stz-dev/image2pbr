@@ -81,3 +81,12 @@ def gemini_model() -> str:
 
 def cache_enabled() -> bool:
     return os.environ.get("IMAGE2PBR_CACHE", "1").strip() not in ("0", "false", "no", "off")
+
+
+AI_MODES = {"qwen": "Qwen describes + Gemini sets (2 requests per image, most detailed)",
+            "gemini": "Gemini only (1 request per image; the image is sent to Google)"}
+
+
+def ai_mode() -> str:
+    m = os.environ.get("IMAGE2PBR_AI_MODE", "qwen").strip().lower()
+    return m if m in AI_MODES else "qwen"

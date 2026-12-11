@@ -10,6 +10,10 @@ Two groups of parameters:
 """
 from __future__ import annotations
 
+import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import cv2
 
@@ -86,7 +90,8 @@ NORMAL_EXTRA = [
     P("scale_coarse", "float", 0.0, "Coarse shape weight", (0, 2, 0.05), hint="weight of coarse scale"),
     *HEIGHT_REGIONS,
     P("flip_green", "bool", False, "Flip Y (DirectX). Off for Blender", hint="OpenGL (Blender) = false"),
-    P("tileable", "bool", True, "Wrap borders (tileable)", hint="wrap borders for tiling textures"),
+    P("tileable", "bool", True, "Wrap borders when the image tiles (auto)",
+      hint="wrap borders for tiling textures; ignored automatically when the image does not tile"),
 ]
 
 HEIGHT_EXTRA = [
@@ -133,27 +138,42 @@ def schema_text(map_name: str, k: int) -> str:
     return "\n".join(lines)
 
 
+def _as_bool(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on", "y")
+    return bool(v)
+
+
 def sanitize(map_name: str, raw: dict, k: int) -> dict:
-    """Clamp an (AI) answer to valid values; missing keys fall back to defaults."""
+    """Clamp an (AI) answer to valid values; missing or broken keys fall back to defaults."""
     out = defaults(map_name)
+    if not isinstance(raw, dict):
+        return out
     pad = 0.6 if map_name == "roughness" else 0.0
     lim = (-1.0, 1.0) if map_name in SIGNED_MAPS else (0.0, 1.0)
     for sp in spec(map_name):
         key = sp["key"]
-        if key not in raw:
+        if key not in raw or raw[key] is None:
             continue
         v = raw[key]
         try:
             if sp["kind"] == "float":
+                x = float(v)
+                if not math.isfinite(x):
+                    continue
                 lo, hi = sp["rng"][0], sp["rng"][1]
-                out[key] = float(min(max(float(v), lo), hi))
+                out[key] = float(min(max(x, lo), hi))
             elif sp["kind"] == "bool":
-                out[key] = bool(v)
+                out[key] = _as_bool(v)
             elif sp["kind"] == "choice":
-                if v in sp["choices"]:
-                    out[key] = v
+                c = str(v).strip().lower()
+                if c in sp["choices"]:
+                    out[key] = c
             else:
+                if isinstance(v, str):
+                    v = [x for x in v.replace(";", ",").split(",") if x.strip()]
                 vals = [float(x) for x in v][:k]
+                vals = [x if math.isfinite(x) else pad for x in vals]
                 vals += [pad] * (k - len(vals))
                 out[key] = [min(max(x, lim[0]), lim[1]) for x in vals]
         except (TypeError, ValueError):
@@ -212,6 +232,75 @@ def preset_params(name: str, map_name: str, k: int) -> dict:
     return sanitize(map_name, PRESETS[name].get(map_name, {}), k)
 
 
+# Base colour clean-up (applied to basecolor.png and the 3D viewer, not to the other maps)
+ALBEDO = [
+    P("albedo_delight", "float", 0.0, "Remove baked light/shadow from base colour", (0, 1, 0.05),
+      hint="0 = keep the photo as is, 1 = flatten large-scale lighting"),
+    P("albedo_radius", "float", 80.0, "Lighting size (px)", (10, 300, 5), hint="size of the shading to remove"),
+    P("albedo_highlights", "float", 0.0, "Tame highlights", (0, 1, 0.05), hint="compress bright specular spots"),
+    P("albedo_shadows", "float", 0.0, "Lift dark shadows", (0, 1, 0.05), hint="brighten the darkest areas"),
+]
+
+
+def albedo_defaults() -> dict:
+    return {sp["key"]: sp["default"] for sp in ALBEDO}
+
+
+def sanitize_albedo(raw: dict | None) -> dict:
+    out = albedo_defaults()
+    for sp in ALBEDO:
+        try:
+            x = float((raw or {})[sp["key"]])
+            if math.isfinite(x):
+                out[sp["key"]] = min(max(x, sp["rng"][0]), sp["rng"][1])
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
+
+
+def is_tileable(rgb: np.ndarray) -> bool:
+    """True when opposite borders match about as well as neighbouring pixels (the image tiles)."""
+    f = rgb.astype(np.float32)
+    inner = (np.abs(f[:, 1:] - f[:, :-1]).mean() + np.abs(f[1:] - f[:-1]).mean()) / 2
+    edge = (np.abs(f[:, 0] - f[:, -1]).mean() + np.abs(f[0] - f[-1]).mean()) / 2
+    return bool(edge <= 1.6 * inner + 2.0)
+
+
+def render_basecolor(rgb: np.ndarray, p: dict | None = None, max_side: int | None = None,
+                     wrap: bool | None = None) -> np.ndarray:
+    """Base colour with optional removal of baked lighting (keeps hue/saturation, works on luminance)."""
+    rgb = fit(rgb, max_side)
+    p = sanitize_albedo(p)
+    if p["albedo_delight"] <= 0 and p["albedo_highlights"] <= 0 and p["albedo_shadows"] <= 0:
+        return rgb
+    if wrap is None:
+        wrap = is_tileable(rgb)
+    s = _scale(rgb)
+    f = rgb.astype(np.float32) / 255.0
+    lin = np.power(f, 2.2)                                   # work in linear light
+    lum = lin @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32) + 1e-4
+    mean = float(lum.mean())
+    gain = np.ones_like(lum)
+    if p["albedo_delight"] > 0:
+        low = _gauss(np.log(lum), p["albedo_radius"] * s, wrap)
+        shade = np.exp(low - float(low.mean()))              # multiplicative shading, mean 1
+        gain = gain * np.power(1.0 / np.maximum(shade, 1e-3), p["albedo_delight"])
+    l2 = lum * gain
+    if p["albedo_highlights"] > 0:
+        knee = _pct(l2, 90)
+        over = np.maximum(l2 - knee, 0)
+        target = knee + over / (1.0 + over * 8.0 * p["albedo_highlights"] / max(knee, 1e-3))
+        gain = gain * (target / l2)
+        l2 = target
+    if p["albedo_shadows"] > 0:
+        lo = _pct(l2, 10)
+        lift = np.clip(1.0 - l2 / max(lo * 2, 1e-4), 0, 1) * p["albedo_shadows"]
+        gain = gain * (1.0 + lift)
+    out = lin * gain[..., None]
+    out = out * (mean / max(float((out @ np.array([0.2126, 0.7152, 0.0722], np.float32)).mean()), 1e-6))
+    return (np.power(np.clip(out, 0, 1), 1 / 2.2) * 255).round().astype(np.uint8)
+
+
 # --------------------------------------------------------------------------
 # Basic operations
 # --------------------------------------------------------------------------
@@ -254,13 +343,50 @@ def make_seamless(rgb: np.ndarray, blend: float = 0.5) -> np.ndarray:
     return np.clip(out, 0, 255).round().astype(np.uint8)
 
 
-def _gauss(x: np.ndarray, sigma: float, wrap: bool) -> np.ndarray:
-    if sigma < 0.05:
-        return x
+def _gauss_exact(x: np.ndarray, sigma: float, wrap: bool, edge: str = "reflect") -> np.ndarray:
     pad = int(np.ceil(sigma * 3)) + 1
-    xp = np.pad(x, pad, mode="wrap" if wrap else "reflect")
+    if wrap and (pad >= x.shape[0] or pad >= x.shape[1]):
+        reps = (pad // x.shape[0] + 2, pad // x.shape[1] + 2)
+        big = np.tile(x, reps)
+        oy, ox = (reps[0] // 2) * x.shape[0], (reps[1] // 2) * x.shape[1]
+        big = cv2.GaussianBlur(big, (0, 0), sigma, borderType=cv2.BORDER_REFLECT)
+        return big[oy:oy + x.shape[0], ox:ox + x.shape[1]]
+    if not wrap and pad >= min(x.shape[:2]):
+        return cv2.GaussianBlur(x, (0, 0), sigma, borderType=cv2.BORDER_REFLECT)
+    xp = np.pad(x, pad, mode="wrap" if wrap else edge)
     xp = cv2.GaussianBlur(xp, (0, 0), sigma)
     return xp[pad:-pad, pad:-pad]
+
+
+def _gauss(x: np.ndarray, sigma: float, wrap: bool) -> np.ndarray:
+    """Gaussian blur with wrap/reflect borders.
+
+    Large sigmas (delight, AO radius at 4K can be hundreds of px) are blurred on a downscaled
+    copy and scaled back: the result is visually identical and 20-200x faster.
+    """
+    if sigma < 0.05:
+        return x
+    h, w = x.shape[:2]
+    f = int(sigma // 3)
+    if f < 3 or min(h, w) // f < 16:
+        return _gauss_exact(x, sigma, wrap)
+    sw, sh = max(1, round(w / f)), max(1, round(h / f))
+    small = cv2.resize(x, (sw, sh), interpolation=cv2.INTER_AREA)
+    fx, fy = w / sw, h / sh
+    s_small = math.sqrt(max(sigma * sigma - (fx * fx) / 6.0, 0.25)) / fx
+    small = _gauss_exact(small, s_small, wrap, edge="symmetric")
+    p = 2                                   # pad so the upscale also wraps / reflects at the borders
+    small = np.pad(small, p, mode="wrap" if wrap else "symmetric")
+    big = cv2.resize(small, (round((sw + 2 * p) * fx), round((sh + 2 * p) * fy)), interpolation=cv2.INTER_LINEAR)
+    oy, ox = round(p * fy), round(p * fx)
+    return np.ascontiguousarray(big[oy:oy + h, ox:ox + w])
+
+
+def _pct(x: np.ndarray, q) -> np.ndarray:
+    """Percentiles on a subsample (exact enough, much faster on big images)."""
+    flat = x.reshape(-1)
+    step = max(1, flat.size // 400_000)
+    return np.percentile(flat[::step], q)
 
 
 def get_channel(f: np.ndarray, name: str) -> np.ndarray:
@@ -284,7 +410,7 @@ def tonal(f: np.ndarray, p: dict, s: float, wrap: bool) -> np.ndarray:
     d = _gauss(d, p["blur"] * s, wrap)
     if p["delight"] > 0:
         d = d - _gauss(d, p["delight"] * s, wrap)
-        lo, hi = np.percentile(d, [1, 99])
+        lo, hi = _pct(d, [1, 99])
         d = np.clip((d - lo) / (hi - lo + 1e-6), 0, 1)
     if p["clahe"] > 0:
         u = (np.clip(d, 0, 1) * 255).astype(np.uint8)
@@ -377,10 +503,10 @@ def _scale(rgb):
     return max(rgb.shape[:2]) / 1024.0          # pixel parameters are defined for a 1024 px image
 
 
-def render_scalar(rgb, kind, p, pal):
+def render_scalar(rgb, kind, p, pal, wrap=True):
     s = _scale(rgb)
     f = rgb.astype(np.float32) / 255.0
-    d = tonal(f, p, s, wrap=True)
+    d = tonal(f, p, s, wrap)
     lo, hi = p["out_min"], max(p["out_max"], p["out_min"])
     amp = hi - lo
 
@@ -402,40 +528,64 @@ def render_scalar(rgb, kind, p, pal):
         if g != 0:
             ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * abs(g) + 1, 2 * abs(g) + 1))
             out = cv2.dilate(out, ker) if g > 0 else cv2.erode(out, ker)
-    return np.clip(_gauss(out, p["smooth_out"] * s, True), 0, 1)
+    return np.clip(_gauss(out, p["smooth_out"] * s, wrap), 0, 1)
 
 
-def compute_height(rgb, p, pal, wrap=True):
+def _height_key(p, wrap):
+    keys = [sp["key"] for sp in TONAL] + ["palette_heights", "palette_softness", "palette_height_amount"]
+    return (wrap,) + tuple(tuple(p.get(k)) if isinstance(p.get(k), list) else p.get(k) for k in keys)
+
+
+class Memo:
+    """Shares the expensive height field between normal / height / ao of the same image."""
+
+    def __init__(self):
+        self._data, self._locks, self._guard = {}, {}, threading.Lock()
+
+    def get(self, key, fn):
+        with self._guard:
+            lock = self._locks.setdefault(key, threading.Lock())
+        with lock:
+            if key not in self._data:
+                self._data[key] = fn()
+            return self._data[key]
+
+
+def compute_height(rgb, p, pal, wrap=True, memo: Memo | None = None):
     """Height field shared by normal / height / ao. Returns (height, detail)."""
-    s = _scale(rgb)
-    f = rgb.astype(np.float32) / 255.0
-    d = tonal(f, p, s, wrap)
-    height = d
-    if abs(p.get("palette_height_amount", 0.0)) > 1e-6:
-        region = _region_map(f, pal, p.get("palette_heights"), p["palette_softness"], fallback=0.0)
-        if region is not None:
-            height = d + p["palette_height_amount"] * region
-    return height.astype(np.float32), d
+    def calc():
+        s = _scale(rgb)
+        f = rgb.astype(np.float32) / 255.0
+        d = tonal(f, p, s, wrap)
+        height = d
+        if abs(p.get("palette_height_amount", 0.0)) > 1e-6:
+            region = _region_map(f, pal, p.get("palette_heights"), p["palette_softness"], fallback=0.0)
+            if region is not None:
+                height = d + p["palette_height_amount"] * region
+        return height.astype(np.float32), d
+    if memo is None:
+        return calc()
+    return memo.get(_height_key(p, wrap), calc)
 
 
-def render_height(rgb, p, pal):
+def render_height(rgb, p, pal, memo=None, wrap=True):
     s = _scale(rgb)
-    h, _ = compute_height(rgb, p, pal)
+    h, _ = compute_height(rgb, p, pal, wrap, memo)
     if p["normalize"]:
-        lo, hi = np.percentile(h, [0.5, 99.5])
+        lo, hi = _pct(h, [0.5, 99.5])
         h = (h - lo) / (hi - lo + 1e-6)
-    return np.clip(_gauss(h, p["smooth_out"] * s, True), 0, 1)
+    return np.clip(_gauss(h, p["smooth_out"] * s, wrap), 0, 1)
 
 
-def render_ao(rgb, p, pal):
+def render_ao(rgb, p, pal, memo=None, wrap=True):
     s = _scale(rgb)
-    h, d = compute_height(rgb, p, pal)
+    h, d = compute_height(rgb, p, pal, wrap, memo)
     r = p["ao_radius"] * s
-    cav = sum(np.maximum(_gauss(h, r * m, True) - h, 0) for m in (1.0, 2.0, 4.0)) / 3.0
-    c = np.clip(cav / (np.percentile(cav, 99.5) + 1e-6), 0, 1)
+    cav = sum(np.maximum(_gauss(h, r * m, wrap) - h, 0) for m in (1.0, 2.0, 4.0)) / 3.0
+    c = np.clip(cav / (_pct(cav, 99.5) + 1e-6), 0, 1)
     ao = 1.0 - np.clip(c * p["ao_strength"] * 0.5, 0, 1) * (1.0 - p["ao_floor"])
     ao = ao * ((1.0 - p["ao_color_mix"]) + p["ao_color_mix"] * d)
-    return np.clip(_gauss(ao, p["smooth_out"] * s, True), 0, 1)
+    return np.clip(_gauss(ao, p["smooth_out"] * s, wrap), 0, 1)
 
 
 def _gradient(hb, wrap):
@@ -445,10 +595,10 @@ def _gradient(hb, wrap):
     return gx, gy
 
 
-def render_normal(rgb, p, pal):
+def render_normal(rgb, p, pal, memo=None, bit16=False, wrap=True):
     s = _scale(rgb)
-    wrap = bool(p["tileable"])
-    height, _ = compute_height(rgb, p, pal, wrap)
+    wrap = bool(p["tileable"]) and wrap
+    height, _ = compute_height(rgb, p, pal, wrap, memo)
 
     gx = np.zeros_like(height)
     gy = np.zeros_like(height)
@@ -464,22 +614,93 @@ def render_normal(rgb, p, pal):
     ny = gy * k * (-1.0 if p["flip_green"] else 1.0)
     nz = np.ones_like(nx)
     ln = np.sqrt(nx * nx + ny * ny + nz * nz)
-    n = np.stack([nx / ln, ny / ln, nz / ln], axis=-1)
-    return ((n * 0.5 + 0.5) * 255).round().astype(np.uint8)
+    n = np.stack([nx / ln, ny / ln, nz / ln], axis=-1) * 0.5 + 0.5
+    if bit16:
+        return (n * 65535).round().astype(np.uint16)
+    return (n * 255).round().astype(np.uint8)
 
 
 def render(rgb: np.ndarray, map_name: str, params: dict, pal: dict | None,
-           max_side: int | None = None, bit16: bool = False) -> np.ndarray:
-    """Render one map. uint8 HxW (or HxWx3 for normal); uint16 for height when bit16."""
+           max_side: int | None = None, bit16: bool = False, memo: Memo | None = None) -> np.ndarray:
+    """Render one map. uint8 HxW (or HxWx3 for normal); uint16 for height/normal when bit16."""
     rgb = fit(rgb, max_side)
+    # wrap the borders only when the image really tiles: on an ordinary photo wrapping would pull
+    # the opposite edge into the blur and leave dark/bright bands along the borders
+    wrap = memo.get(("tileable",), lambda: is_tileable(rgb)) if memo else is_tileable(rgb)
     if map_name == "normal":
-        return render_normal(rgb, params, pal)
+        return render_normal(rgb, params, pal, memo, bit16, wrap)
     if map_name == "height":
-        x = render_height(rgb, params, pal)
+        x = render_height(rgb, params, pal, memo, wrap)
     elif map_name == "ao":
-        x = render_ao(rgb, params, pal)
+        x = render_ao(rgb, params, pal, memo, wrap)
     else:
-        x = render_scalar(rgb, map_name, params, pal)
+        x = render_scalar(rgb, map_name, params, pal, wrap)
     if bit16 and map_name == "height":
         return (x * 65535).round().astype(np.uint16)
     return (x * 255).round().astype(np.uint8)
+
+
+def render_set(rgb: np.ndarray, params_by_map: dict, pal: dict | None, max_side: int | None = None,
+               bit16: bool = False, workers: int | None = None) -> dict:
+    """Render several maps at once: shared height field + parallel threads (OpenCV releases the GIL)."""
+    rgb = np.ascontiguousarray(fit(rgb, max_side))
+    memo = Memo()
+    names = [m for m in MAPS if m in params_by_map]
+    if len(names) <= 1:
+        return {m: render(rgb, m, params_by_map[m], pal, None, bit16, memo) for m in names}
+    with ThreadPoolExecutor(max_workers=workers or min(4, len(names))) as ex:
+        futs = {m: ex.submit(render, rgb, m, params_by_map[m], pal, None, bit16, memo) for m in names}
+        return {m: f.result() for m, f in futs.items()}
+
+
+# --------------------------------------------------------------------------
+# Loading
+# --------------------------------------------------------------------------
+def to_rgb8(a: np.ndarray) -> np.ndarray:
+    """Any image array (gray, RGBA, 16-bit, float) -> RGB uint8."""
+    a = np.asarray(a)
+    if a.dtype == np.uint16:
+        a = (a.astype(np.float32) / 257.0)
+    elif a.dtype.kind == "f":
+        a = np.clip(a * (255.0 if a.max(initial=0) <= 1.0 else 1.0), 0, 255)
+    elif a.dtype.kind in "iu" and a.dtype != np.uint8:
+        mx = float(a.max(initial=0)) or 1.0
+        a = a.astype(np.float32) * (255.0 / mx if mx > 255 else 1.0)
+    if a.ndim == 3 and a.shape[2] == 4:                  # composite alpha on mid grey, not on black
+        al = a[..., 3:4].astype(np.float32) / 255.0
+        a = a[..., :3].astype(np.float32) * al + 128.0 * (1 - al)
+    if a.ndim == 3 and a.shape[2] == 2:
+        a = a[..., 0]
+    if a.ndim == 2:
+        a = np.stack([a] * 3, -1)
+    return np.clip(np.asarray(a)[..., :3], 0, 255).round().astype(np.uint8)
+
+
+def load_image(path: str) -> np.ndarray:
+    """Load any image file as RGB uint8: EXIF rotation, 16-bit PNG/TIFF, alpha, unicode paths."""
+    from PIL import Image, ImageOps
+    with Image.open(path) as im:
+        im = ImageOps.exif_transpose(im)
+        if im.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
+            arr = np.array(im)
+            if im.mode in ("I", "F") and arr.max(initial=0) > 255:
+                arr = arr.astype(np.float32) / max(float(arr.max()), 1.0)
+            return to_rgb8(arr)
+        if im.mode == "P":
+            im = im.convert("RGBA")
+        if im.mode not in ("RGB", "RGBA", "L", "LA"):
+            im = im.convert("RGB")
+        arr = np.array(im)
+    if arr.ndim == 3 and arr.shape[2] == 2:                # LA
+        arr = np.dstack([arr[..., 0]] * 3 + [arr[..., 1]])
+    # 16-bit RGB PNGs are decoded by OpenCV (Pillow reduces them to 8-bit)
+    if path.lower().endswith((".png", ".tif", ".tiff")):
+        try:
+            raw = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_UNCHANGED)
+            if raw is not None and raw.dtype == np.uint16 and raw.ndim == 3:
+                raw = cv2.cvtColor(raw, cv2.COLOR_BGRA2RGBA if raw.shape[2] == 4 else cv2.COLOR_BGR2RGB)
+                if raw.shape[:2] == arr.shape[:2]:
+                    return to_rgb8(raw)
+        except (OSError, cv2.error):
+            pass
+    return to_rgb8(arr)

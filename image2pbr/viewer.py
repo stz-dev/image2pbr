@@ -28,8 +28,9 @@ def _data_uri(arr: np.ndarray, size: int, jpeg: bool = False) -> str:
     return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
 
 
-def build_document(albedo: np.ndarray, maps: dict, size: int = 512) -> str:
+def build_document(albedo: np.ndarray, maps: dict, size: int = 1024) -> str:
     """albedo: RGB uint8. maps: name -> uint8 array (roughness, metallic, normal, height, ao)."""
+    size = int(max(16, min(size, max(albedo.shape[:2]))))          # never upscale small images
     uris = {"basecolor": _data_uri(albedo, size, jpeg=True)}
     for name in LAYERS[1:]:
         arr = maps.get(name)
