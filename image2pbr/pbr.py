@@ -446,12 +446,70 @@ def extract_palette(rgb: np.ndarray, k: int = 6) -> dict:
                 hsv=hsv_c, share=counts / counts.sum())
 
 
+MAX_PALETTE = 12
+
+
+def palette_from_colors(rgb: np.ndarray, colors, names=None) -> dict:
+    """Palette from colours the user chose (RGB 0..255). Area shares are measured on the image."""
+    cols = np.clip(np.array(colors, dtype=np.float32).reshape(-1, 3), 0, 255)[:MAX_PALETTE]
+    if len(cols) == 0:
+        raise ValueError("The palette needs at least one colour.")
+    k = len(cols)
+    lab_c = cv2.cvtColor(cols.reshape(-1, 1, 3) / 255.0, cv2.COLOR_RGB2LAB).reshape(-1, 3)
+    small = fit(rgb, 160)
+    lab = cv2.cvtColor(small.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB).reshape(-1, 3)
+    d = ((lab[:, None, :] - lab_c[None, :, :]) ** 2).sum(-1)
+    counts = np.bincount(d.argmin(1), minlength=k).astype(np.float32)
+    hsv_c = cv2.cvtColor(cols.reshape(-1, 1, 3) / 255.0, cv2.COLOR_RGB2HSV).reshape(-1, 3)
+    names = [str(n or "").strip()[:40] for n in (list(names or []) + [""] * k)[:k]]
+    return dict(lab=lab_c.astype(np.float32), rgb=cols.round().astype(np.uint8), hsv=hsv_c,
+                share=counts / max(float(counts.sum()), 1.0), custom=True, names=names)
+
+
+def palette_edit(rgb: np.ndarray, pal: dict, colors=None, names=None, add=None, remove: int | None = None) -> dict:
+    """New (custom) palette from an existing one: change colours / names, add one colour or remove one."""
+    cols = [tuple(int(x) for x in c) for c in pal["rgb"]] if colors is None else [tuple(c) for c in colors]
+    nms = list(pal.get("names") or [""] * len(pal["share"])) if names is None else list(names)
+    nms = (nms + [""] * len(cols))[:len(cols)]
+    if add is not None:
+        if len(cols) >= MAX_PALETTE:
+            raise ValueError(f"The palette can hold at most {MAX_PALETTE} colours.")
+        cols.append(tuple(int(x) for x in add))
+        nms.append("")
+    if remove is not None:
+        if not 0 <= remove < len(cols):
+            raise ValueError(f"There is no colour #{remove}.")
+        if len(cols) == 1:
+            raise ValueError("The palette needs at least one colour.")
+        del cols[remove], nms[remove]
+    return palette_from_colors(rgb, cols, nms)
+
+
+def hex_to_rgb(h: str):
+    h = str(h or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6:
+        raise ValueError(f"'{h}' is not a colour like #a1b2c3")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def sample_color(rgb: np.ndarray, x: int, y: int, radius: int = 3):
+    """Median colour of a small square around (x, y): one noisy pixel does not decide."""
+    h, w = rgb.shape[:2]
+    x, y = int(min(max(x, 0), w - 1)), int(min(max(y, 0), h - 1))
+    patch = rgb[max(0, y - radius):y + radius + 1, max(0, x - radius):x + radius + 1].reshape(-1, 3)
+    return tuple(int(v) for v in np.median(patch, axis=0))
+
+
 def palette_info(pal: dict) -> list[dict]:
     out = []
+    names = list(pal.get("names") or [])
     for i, (c, hsv, sh) in enumerate(zip(pal["rgb"], pal["hsv"], pal["share"])):
         out.append(dict(index=i, hex="#%02x%02x%02x" % tuple(int(x) for x in c),
                         hue=int(hsv[0]), saturation=round(float(hsv[1]), 2),
-                        brightness=round(float(hsv[2]), 2), share_percent=round(float(sh) * 100, 1)))
+                        brightness=round(float(hsv[2]), 2), share_percent=round(float(sh) * 100, 1),
+                        name=names[i] if i < len(names) else ""))
     return out
 
 
@@ -463,8 +521,15 @@ def palette_html(pal: dict) -> str:
             f'<div style="display:inline-block;width:92px;margin:3px;border-radius:8px;overflow:hidden;'
             f'border:1px solid #8884;text-align:center;font:12px sans-serif">'
             f'<div style="background:{it["hex"]};color:{txt};padding:14px 0;font-size:18px"><b>{it["index"]}</b></div>'
-            f'<div style="padding:3px">{it["hex"]}<br>{it["share_percent"]}%</div></div>')
-    return "".join(cells)
+            f'<div style="padding:3px">{it["hex"]}<br>{it["share_percent"]}%'
+            + (f'<br><i>{_esc(it["name"])}</i>' if it["name"] else "") + '</div></div>')
+    head = ('<div style="font:12px sans-serif;opacity:.7;margin:2px 4px">'
+            + ("Your own palette" if pal.get("custom") else "Automatic palette") + "</div>")
+    return head + "".join(cells)
+
+
+def _esc(t: str) -> str:
+    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def palette_weights(f: np.ndarray, pal: dict, softness: float) -> np.ndarray:

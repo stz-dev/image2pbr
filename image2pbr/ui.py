@@ -125,10 +125,212 @@ def _gallery(maps: dict) -> list:
 
 
 def _ensure_pal(rgb, pal, k):
+    if pal is not None and pal.get("custom"):        # the user's own palette is never replaced silently
+        return pal
     k = int(k)
     if pal is None or len(pal["share"]) != k:
         pal = pbr.extract_palette(rgb, k)
     return pal
+
+
+def _kk(pal, k) -> int:
+    return len(pal["share"]) if pal else int(k)
+
+
+# ---------------- per-colour material table
+TABLE_HEADERS = ["#", "Colour (hex)", "Area %", "What it is (your label)", "Roughness 0..1", "Metallic 0..1",
+                 "Height -1..1"]
+# which list widget each value column writes to
+TABLE_TARGETS = {4: [("roughness", "palette_values")], 5: [("metallic", "palette_values")],
+                 6: [("height", "palette_heights"), ("normal", "palette_heights"), ("ao", "palette_heights")]}
+
+
+def _parse_list(v) -> list:
+    try:
+        return [float(x) for x in str(v or "").replace(";", ",").split(",") if x.strip()]
+    except ValueError:
+        return []
+
+
+def _widget_value(vals, map_name, key):
+    for (m, sp), v in zip(FLAT, vals):
+        if m == map_name and sp["key"] == key:
+            return v
+    return None
+
+
+def _fmt(x) -> str:
+    return f"{x:.2f}".rstrip("0").rstrip(".") if x is not None else ""
+
+
+def _table(pal, vals) -> list:
+    """One row per palette colour with the per-colour values currently in the sliders."""
+    if not pal:
+        return []
+    cols = {c: _parse_list(_widget_value(vals, *TABLE_TARGETS[c][0])) for c in TABLE_TARGETS}
+    rows = []
+    for it in pbr.palette_info(pal):
+        i = it["index"]
+        rows.append([i, it["hex"], it["share_percent"], it["name"]]
+                    + [_fmt(cols[c][i]) if i < len(cols[c]) else "" for c in (4, 5, 6)])
+    return rows
+
+
+def _table_rows(table) -> list:
+    if table is None:
+        return []
+    if hasattr(table, "values"):                     # pandas DataFrame
+        table = table.values.tolist()
+    return [list(r) for r in table if r is not None and len(r) >= 7]
+
+
+def _cell_float(v, lo, hi, label, row):
+    if v is None or (isinstance(v, float) and np.isnan(v)) or str(v).strip() == "":
+        return None
+    try:
+        x = float(str(v).replace(",", "."))
+    except ValueError:
+        raise gr.Error(f"Row #{row}, {label}: '{v}' is not a number.")
+    return min(max(x, lo), hi)
+
+
+def _list_updates(new_lists: dict, vals, amount_on: bool = False) -> list:
+    """Widget updates that only touch the per-colour list boxes (and switch palette height on if needed)."""
+    ups = []
+    for (m, sp), v in zip(FLAT, vals):
+        key = (m, sp["key"])
+        if key in new_lists:
+            ups.append(gr.update(value=", ".join(_fmt(x) for x in new_lists[key])))
+        elif amount_on and sp["key"] == "palette_height_amount" and m in ("height", "normal", "ao") \
+                and abs(float(v or 0)) < 1e-6:
+            ups.append(gr.update(value=0.5 if m != "ao" else 0.3))
+        else:
+            ups.append(gr.update())
+    return ups
+
+
+def do_table_edit(table, src, pal, k, *vals):
+    """Apply the edited table: colours/labels -> palette, values -> per-colour list boxes."""
+    rows = _table_rows(table)
+    if src is None or not pal or not rows:
+        return [pal, gr.update()] + [gr.update()] * len(FLAT)
+    rgb = _to_rgb(src)
+    n = len(pal["share"])
+    rows = rows[:n]
+    old = pbr.palette_info(pal)
+    colors, names, changed = [], [], False
+    for r, it in zip(rows, old):
+        try:
+            c = pbr.hex_to_rgb(r[1]) if str(r[1] or "").strip() else pbr.hex_to_rgb(it["hex"])
+        except ValueError as e:
+            raise gr.Error(f"Row #{it['index']}: {e}")
+        name = str(r[3] or "").strip()
+        if name.lower() == "nan":
+            name = ""
+        changed |= ("#%02x%02x%02x" % c) != it["hex"] or name != it["name"]
+        colors.append(c)
+        names.append(name)
+    if changed:
+        pal = pbr.palette_edit(rgb, pal, colors=colors, names=names)
+
+    limits = {4: (0, 1, "roughness"), 5: (0, 1, "metallic"), 6: (-1, 1, "height")}
+    new_lists, heights_set = {}, False
+    for c, targets in TABLE_TARGETS.items():
+        lo, hi, label = limits[c]
+        cells = [_cell_float(r[c], lo, hi, label, r[0]) for r in rows]
+        if all(x is None for x in cells):
+            values = []                               # column empty = no per-colour values
+        else:
+            default = 0.6 if c == 4 else 0.0          # neutral value for empty cells
+            values = [default if x is None else x for x in cells]
+            heights_set |= c == 6 and any(abs(x) > 1e-6 for x in values)
+        for t in targets:
+            new_lists[t] = values
+    return [pal, pbr.palette_html(pal)] + _list_updates(new_lists, vals, heights_set)
+
+
+def _fixed_columns(n: int) -> dict:
+    """Gradio 6 renamed col_count -> column_count; support both."""
+    import inspect
+    params = inspect.signature(gr.Dataframe.__init__).parameters
+    return {"column_count": (n, "fixed")} if "column_count" in params else {"col_count": (n, "fixed")}
+
+
+def do_table_refresh(pal, *vals):
+    return _table(pal, vals)
+
+
+def _shift_lists(vals, remove: int) -> dict:
+    """Remove one colour's value from every per-colour list (indices after it move up)."""
+    out = {}
+    for (m, sp), v in zip(FLAT, vals):
+        if sp["kind"] == "list":
+            lst = _parse_list(v)
+            if remove < len(lst):
+                del lst[remove]
+            out[(m, sp["key"])] = lst
+    return out
+
+
+def _clear_lists(vals) -> dict:
+    return {(m, sp["key"]): [] for (m, sp) in FLAT if sp["kind"] == "list"}
+
+
+def do_pick_color(src, pal, k, pick_on, evt: gr.SelectData):
+    """Eyedropper: clicking the source image adds the colour under the cursor to the palette."""
+    if not pick_on or src is None or evt is None or evt.index is None:
+        return gr.update(), gr.update()
+    rgb = _to_rgb(src)
+    x, y = evt.index[0], evt.index[1]
+    pal = _ensure_pal(rgb, pal, k)
+    try:
+        pal = pbr.palette_edit(rgb, pal, add=pbr.sample_color(rgb, x, y))
+    except ValueError as e:
+        raise gr.Error(str(e))
+    gr.Info(f"Colour {pbr.palette_info(pal)[-1]['hex']} added as #{len(pal['share']) - 1}.")
+    return pal, pbr.palette_html(pal)
+
+
+def do_add_color(src, pal, k, color):
+    if src is None:
+        raise gr.Error("Upload an image first.")
+    rgb = _to_rgb(src)
+    pal = _ensure_pal(rgb, pal, k)
+    try:
+        c = color if isinstance(color, (list, tuple)) else _color_value(color)
+        pal = pbr.palette_edit(rgb, pal, add=c)
+    except ValueError as e:
+        raise gr.Error(str(e))
+    return pal, pbr.palette_html(pal)
+
+
+def _color_value(v):
+    """gr.ColorPicker gives '#rrggbb' or 'rgba(r, g, b, a)'."""
+    s = str(v or "").strip()
+    if s.startswith("rgb"):
+        nums = [float(x) for x in s[s.index("(") + 1:s.index(")")].split(",")[:3]]
+        return tuple(int(round(x)) for x in nums)
+    return pbr.hex_to_rgb(s)
+
+
+def do_remove_color(src, pal, k, idx, *vals):
+    if src is None or not pal:
+        raise gr.Error("Upload an image first.")
+    try:
+        i = int(idx)
+        pal = pbr.palette_edit(_to_rgb(src), pal, remove=i)
+    except (TypeError, ValueError) as e:
+        raise gr.Error(str(e))
+    return [pal, pbr.palette_html(pal)] + _list_updates(_shift_lists(vals, i), vals)
+
+
+def do_auto_palette(src, k, *vals):
+    """Back to the automatic k-means palette. Per-colour values belong to the old colours, so they are cleared."""
+    if src is None:
+        return [None, ""] + [gr.update()] * len(FLAT)
+    pal = pbr.extract_palette(_to_rgb(src), int(k))
+    return [pal, pbr.palette_html(pal)] + _list_updates(_clear_lists(vals), vals)
+
 
 
 def _size(choice) -> int | None:
@@ -197,7 +399,7 @@ def _push(hist, map_name, params):
 # --------------------------------------------------------------------------
 def on_upload(path, k):
     """Decode the file ONCE (16-bit, alpha, EXIF rotation handled) and keep it in memory."""
-    empty = (None, None, "", {}, {}, None, "", "", "", [])
+    empty = (None, None, "", {}, {}, None, "", "", "", [], [])
     if not path:
         return empty
     try:
@@ -208,19 +410,25 @@ def on_upload(path, k):
     h, w = rgb.shape[:2]
     info = f"**{w} × {h} px**" + ("  ·  large image: previews use 1024 px, exports use the chosen size"
                                    if max(h, w) > PREVIEW_SIDE else "")
-    return rgb, pal, pbr.palette_html(pal), {}, {}, None, "", "", info, []
+    return rgb, pal, pbr.palette_html(pal), {}, {}, None, "", "", info, [], _table(pal, [])
 
 
-def on_k_change(src, k):
+def on_k_change(src, k, *vals):
+    """New automatic palette with k colours; old per-colour values no longer match, so they are cleared."""
+    return do_auto_palette(src, k, *vals)
+
+
+def on_keep_palette(src, pal, k):
+    """Used before AI steps: keep the current (maybe custom) palette, create one only if missing."""
     if src is None:
-        return None, ""
-    pal = pbr.extract_palette(_to_rgb(src), int(k))
+        return pal, gr.update()
+    pal = _ensure_pal(_to_rgb(src), pal, k)
     return pal, pbr.palette_html(pal)
 
 
 def _render_impl(img, pal, k, seamless, blend, map_name, maps, hist, vals, push):
     if img is None:
-        return None, maps, hist, gr.update()
+        return None, maps, hist, gr.update(), gr.update()
     rgb = _prep(img, seamless, blend, PREVIEW_SIDE)
     pal = _ensure_pal(_to_rgb(img), pal, k)
     params = _params_from_widgets(map_name, vals)
@@ -229,7 +437,7 @@ def _render_impl(img, pal, k, seamless, blend, map_name, maps, hist, vals, push)
     maps[map_name] = out
     if push:
         hist = _push(hist, map_name, params)
-    return _show(out), maps, hist, _gallery(maps)
+    return _show(out), maps, hist, _gallery(maps), _table(pal, vals)
 
 
 def do_render(img, pal, k, seamless, blend, map_name, maps, hist, *vals):
@@ -261,16 +469,16 @@ def do_albedo_preview(src, seamless, blend, *avals):
     return pbr.render_basecolor(_prep(src, seamless, blend, PREVIEW_SIDE), _albedo(avals))
 
 
-def do_preset(img, k, map_name, preset):
+def do_preset(img, k, map_name, preset, pal=None):
     if not preset:
         return [gr.update()] * len(FLAT)
-    return _widget_updates({map_name: presets.get_params(preset, map_name, int(k))})
+    return _widget_updates({map_name: presets.get_params(preset, map_name, _kk(pal, k))})
 
 
-def do_preset_all(k, preset):
+def do_preset_all(k, preset, pal=None):
     if not preset:
         return [gr.update()] * len(FLAT)
-    return _widget_updates({m: presets.get_params(preset, m, int(k)) for m in pbr.MAPS})
+    return _widget_updates({m: presets.get_params(preset, m, _kk(pal, k)) for m in pbr.MAPS})
 
 
 def do_save_preset(name, include_lists, *vals):
@@ -666,6 +874,25 @@ def build() -> gr.Blocks:
                                 btn_pdel = gr.Button("🗑 Delete selected preset")
                         err_box = gr.Markdown("")
                         palette_html = gr.HTML()
+                        with gr.Accordion("🎨 Material of each colour (edit the table)", open=True):
+                            gr.Markdown("Type values for any colour and press **Enter** / click outside the cell. "
+                                        "Empty column = not used. Change *Colour (hex)* to move a palette colour, "
+                                        "and give colours a label (e.g. *rust*, *bare steel*): the AI uses your "
+                                        "labels too. Height also shapes the normal and AO maps.")
+                            pal_table = gr.Dataframe(headers=TABLE_HEADERS, value=[], type="array",
+                                                     datatype=["number", "str", "number", "str", "str", "str", "str"],
+                                                     **_fixed_columns(len(TABLE_HEADERS)), interactive=True,
+                                                     wrap=True)
+                        with gr.Accordion("✏️ Edit the palette", open=False):
+                            pick_on = gr.Checkbox(value=False, label="🎯 Eyedropper: click the source image to add "
+                                                                     "the colour under the cursor")
+                            with gr.Row():
+                                new_color = gr.ColorPicker(value="#808080", label="Colour", scale=1)
+                                btn_add_col = gr.Button("➕ Add colour", scale=1)
+                            with gr.Row():
+                                del_idx = gr.Number(value=0, precision=0, minimum=0, label="Colour #", scale=1)
+                                btn_del_col = gr.Button("🗑 Remove colour", scale=1)
+                            btn_auto_pal = gr.Button("↺ Back to the automatic palette (uses 'Palette colours')")
                         desc = gr.Textbox(label="Texture description (editable)", lines=8)
                         notes = gr.Textbox(label="Gemini notes", lines=3, interactive=False)
 
@@ -765,11 +992,25 @@ def build() -> gr.Blocks:
 
         # ------------------------------------------------------------------ events
         render_in = [src, pal_state, k_slider, seamless, blend, map_choice, maps_state, hist_state] + comps
-        render_out = [result, maps_state, hist_state, gallery]
+        render_out = [result, maps_state, hist_state, gallery, pal_table]
 
         img.change(on_upload, [img, k_slider],
-                   [src, pal_state, palette_html, maps_state, hist_state, result, desc, notes, img_info, gallery])
-        k_slider.release(on_k_change, [src, k_slider], [pal_state, palette_html])
+                   [src, pal_state, palette_html, maps_state, hist_state, result, desc, notes, img_info, gallery,
+                    pal_table]).then(do_render, render_in, render_out)
+        pal_out = [pal_state, palette_html]
+        k_slider.release(on_k_change, [src, k_slider] + comps, pal_out + comps).then(do_render, render_in, render_out)
+
+        # palette editing
+        pal_table.input(do_table_edit, [pal_table, src, pal_state, k_slider] + comps, pal_out + comps).then(
+            do_render, render_in, render_out)
+        img.select(do_pick_color, [src, pal_state, k_slider, pick_on], pal_out).then(
+            do_render, render_in, render_out)
+        btn_add_col.click(do_add_color, [src, pal_state, k_slider, new_color], pal_out).then(
+            do_render, render_in, render_out)
+        btn_del_col.click(do_remove_color, [src, pal_state, k_slider, del_idx] + comps, pal_out + comps).then(
+            do_render, render_in, render_out)
+        btn_auto_pal.click(do_auto_palette, [src, k_slider] + comps, pal_out + comps).then(
+            do_render, render_in, render_out)
         map_choice.change(do_switch, map_choice, [groups[m] for m in pbr.MAPS]).then(
             do_render, render_in, render_out)
 
@@ -784,7 +1025,7 @@ def build() -> gr.Blocks:
         e.success(do_render, render_in, render_out)
 
         # auto for the current map: describe -> params -> render
-        e1 = btn_auto.click(on_k_change, [src, k_slider], [pal_state, palette_html])
+        e1 = btn_auto.click(on_keep_palette, [src, pal_state, k_slider], pal_out)
         e2 = e1.success(do_describe, ai_in + [hint, fresh], [desc, err_box])
         e2.failure(show_error, None, err_box)
         e3 = e2.success(do_params, ai_in + [map_choice, desc, hint, send_img], [notes, err_box] + comps)
@@ -796,10 +1037,11 @@ def build() -> gr.Blocks:
                                            hist_state, bit16, fresh] + albedo_comps,
                           [desc, notes, err_box, result, maps_state, hist_state, zip_file, gallery] + comps)
         e.failure(show_error, None, err_box)
+        e.success(do_table_refresh, [pal_state] + comps, pal_table)
         e.success(do_preview, prev_in, prev_out)
 
-        preset.input(do_preset, [src, k_slider, map_choice, preset], comps).then(do_render, render_in, render_out)
-        btn_preset_all.click(do_preset_all, [k_slider, preset], comps).then(do_render, render_in, render_out)
+        preset.input(do_preset, [src, k_slider, map_choice, preset, pal_state], comps).then(do_render, render_in, render_out)
+        btn_preset_all.click(do_preset_all, [k_slider, preset, pal_state], comps).then(do_render, render_in, render_out)
         btn_psave.click(do_save_preset, [preset_name, preset_lists] + comps, [preset, b_preset, preset_name])
         btn_pdel.click(do_delete_preset, preset, [preset, b_preset])
 

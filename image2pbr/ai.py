@@ -399,7 +399,9 @@ PROMPT_VERSION = "4"
 def _palette_text(pal: dict) -> str:
     return "\n".join(
         f'  #{c["index"]}: {c["hex"]}, hue={c["hue"]}, saturation={c["saturation"]}, '
-        f'brightness={c["brightness"]}, area={c["share_percent"]}%' for c in pbr.palette_info(pal))
+        f'brightness={c["brightness"]}, area={c["share_percent"]}%'
+        + (f', the user says this colour is: "{c["name"]}"' if c.get("name") else "")
+        for c in pbr.palette_info(pal))
 
 
 def _gemini_call(todo: list[str], description: str | None, colors: str, k: int, hint: str,
@@ -422,7 +424,8 @@ def _gemini_call(todo: list[str], description: str | None, colors: str, k: int, 
         "random-looking patterns).\n\n"
         + about
         + f"PALETTE ({k} colours, index = position in the list-type parameters):\n{colors}\n"
-        "Match the regions of the description to these palette colours by hue and brightness.\n\n"
+        "Match the regions of the description to these palette colours by hue and brightness. "
+        "Where the user named a colour, trust that name.\n\n"
         + (f"USER HINT: {hint}\n\n" if hint else "")
         + "Maps to configure: " + ", ".join(todo) + ".\n"
         "Keep them CONSISTENT: normal, height and ao describe the same relief, so use the same "

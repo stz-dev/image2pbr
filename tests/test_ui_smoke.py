@@ -37,7 +37,8 @@ def _upload(tmp_path, size=256, k=4):
 
 
 def test_upload_decodes_once_and_resets(tmp_path):
-    src, pal, html, maps, hist, result, desc, notes, info, gal = _upload(tmp_path, 300)
+    src, pal, html, maps, hist, result, desc, notes, info, gal, table = _upload(tmp_path, 300)
+    assert len(table) == 4 and table[0][1].startswith("#")
     assert src.shape == (300, 300, 3) and len(pal["share"]) == 4
     assert desc == "" and notes == "" and "300" in info and gal == []
     assert ui.on_upload(None, 4)[0] is None
@@ -68,11 +69,11 @@ def test_generate_all_flow_with_fake_ai(monkeypatch, tmp_path):
 def test_undo_restores_previous_values(tmp_path):
     src, pal, _, maps, hist, *_ = _upload(tmp_path, 128)
     vals = [(sp["default"] if sp["kind"] != "list" else "") for _, sp in ui.FLAT]
-    _, maps, hist, gal = ui.do_render(src, pal, 4, False, 0.5, "roughness", maps, hist, *vals)
+    _, maps, hist, gal, _t = ui.do_render(src, pal, 4, False, 0.5, "roughness", maps, hist, *vals)
     idx = next(i for i, (m, sp) in enumerate(ui.FLAT) if m == "roughness" and sp["key"] == "blur")
     vals2 = list(vals)
     vals2[idx] = 3.0
-    _, maps, hist, gal = ui.do_render(src, pal, 4, False, 0.5, "roughness", maps, hist, *vals2)
+    _, maps, hist, gal, _t = ui.do_render(src, pal, 4, False, 0.5, "roughness", maps, hist, *vals2)
     res = ui.do_undo("roughness", hist)
     assert res[0]["roughness"][-1]["blur"] == 0.0
     assert len(gal) == 1
@@ -155,3 +156,83 @@ def test_gemini_only_mode_does_everything_in_one_request(monkeypatch, tmp_path):
     desc, _ = ui.do_describe(src, pal, 4, False, 0.5, "", False)
     ui.do_params(src, pal, 4, False, 0.5, "ao", desc, "", False)
     assert len(sent) == 1
+
+
+def _vals():
+    return [(sp["default"] if sp["kind"] != "list" else "") for _, sp in ui.FLAT]
+
+
+def _val(ups, m, key):
+    for (mm, sp), up in zip(ui.FLAT, ups):
+        if mm == m and sp["key"] == key:
+            return up.get("value") if isinstance(up, dict) else None
+
+
+def test_table_edit_sets_per_colour_values_and_labels(tmp_path):
+    src, pal, *_ = _upload(tmp_path, 200, 4)
+    vals = _vals()
+    table = ui._table(pal, vals)
+    assert len(table) == 4 and all(r[4] == "" for r in table)
+    table[0][3], table[0][4], table[0][5] = "rust", "0.9", ""
+    table[2][4], table[2][6] = "0,2", "0.5"                   # comma decimal is accepted
+    out = ui.do_table_edit(table, src, pal, 4, *vals)
+    pal2, html, ups = out[0], out[1], out[2:]
+    assert pal2["names"][0] == "rust" and "rust" in html
+    assert _val(ups, "roughness", "palette_values") == "0.9, 0.6, 0.2, 0.6"
+    assert _val(ups, "metallic", "palette_values") == ""                # empty column = not used
+    assert _val(ups, "height", "palette_heights") == "0, 0, 0.5, 0"
+    assert _val(ups, "normal", "palette_heights") == "0, 0, 0.5, 0"
+    assert _val(ups, "height", "palette_height_amount") == 0.5          # switched on automatically
+    with pytest.raises(gr.Error):
+        bad = ui._table(pal, vals)
+        bad[1][5] = "abc"
+        ui.do_table_edit(bad, src, pal, 4, *vals)
+
+
+def test_table_hex_change_moves_colour_and_keeps_custom(tmp_path):
+    src, pal, *_ = _upload(tmp_path, 200, 4)
+    table = ui._table(pal, _vals())
+    table[1][1] = "#ff0000"
+    pal2 = ui.do_table_edit(table, src, pal, 4, *_vals())[0]
+    assert pal2["custom"] and tuple(pal2["rgb"][1]) == (255, 0, 0)
+    assert ui._ensure_pal(src, pal2, 9) is pal2                  # slider value does not replace it
+
+
+def test_add_remove_and_reset_palette(tmp_path):
+    src, pal, *_ = _upload(tmp_path, 200, 4)
+    pal = ui.do_add_color(src, pal, 4, "#00ff00")[0]
+    assert len(pal["share"]) == 5 and tuple(pal["rgb"][4]) == (0, 255, 0)
+    pal = ui.do_add_color(src, pal, 4, "rgba(10, 20, 30, 1)")[0]
+    assert tuple(pal["rgb"][5]) == (10, 20, 30)
+    vals = _vals()
+    idx = next(i for i, (m, sp) in enumerate(ui.FLAT) if m == "roughness" and sp["key"] == "palette_values")
+    vals[idx] = "0.1, 0.2, 0.3, 0.4, 0.5, 0.6"
+    out = ui.do_remove_color(src, pal, 4, 1, *vals)
+    assert len(out[0]["share"]) == 5
+    assert _val(out[2:], "roughness", "palette_values") == "0.1, 0.3, 0.4, 0.5, 0.6"   # values follow colours
+    out = ui.do_auto_palette(src, 3, *vals)
+    assert len(out[0]["share"]) == 3 and not out[0].get("custom")
+    assert _val(out[2:], "roughness", "palette_values") == ""
+    with pytest.raises(gr.Error):
+        ui.do_remove_color(src, pbr.palette_from_colors(src, [(1, 2, 3)]), 4, 0, *vals)
+
+
+def test_eyedropper_adds_sampled_colour(tmp_path):
+    src, pal, *_ = _upload(tmp_path, 120, 3)
+
+    class Evt:
+        index = [10, 20]
+    pal2, html = ui.do_pick_color(src, pal, 3, True, Evt())
+    assert len(pal2["share"]) == 4
+    assert tuple(pal2["rgb"][3]) == pbr.sample_color(src, 10, 20)
+    assert ui.do_pick_color(src, pal, 3, False, Evt())[0]["__type__"] == "update"   # eyedropper off
+
+
+def test_custom_palette_renders_and_reaches_ai(tmp_path):
+    from image2pbr import ai
+    src, pal, *_ = _upload(tmp_path, 160, 3)
+    pal = pbr.palette_edit(src, pal, names=["bare steel", "", "rust"])
+    text = ai._palette_text(pal)
+    assert 'the user says this colour is: "rust"' in text and text.count("user says") == 2
+    p = pbr.sanitize("roughness", {"palette_values": [0.1, 0.5, 0.9]}, 3)
+    assert pbr.render(src, "roughness", p, pal).shape == src.shape[:2]
